@@ -58,6 +58,7 @@ let nifty50State = {
   currentCandle: null,
   lastMinute: null,
   completedCandles: [],
+  volumeAtCandleStart: null,
   subscribed: false,
   historyLoaded: false,
 };
@@ -799,12 +800,14 @@ function handleTick(tick) {
 function handleNifty50Tick(tick) {
   const price = extractTickPrice(tick);
   const minute = extractTickMinute(tick);
+  const cumulativeVolume = extractTickCumulativeVolume(tick);
 
   if (!price || !minute) return;
   if (fakePeAnchor == null) fakePeAnchor = 2 * price;
 
   if (!nifty50State.lastMinute) {
     nifty50State.lastMinute = minute;
+    nifty50State.volumeAtCandleStart = cumulativeVolume;
     nifty50State.currentCandle = {
       time: minute,
       open: price,
@@ -822,11 +825,20 @@ function handleNifty50Tick(tick) {
     if (price > nifty50State.currentCandle.high) nifty50State.currentCandle.high = price;
     if (price < nifty50State.currentCandle.low) nifty50State.currentCandle.low = price;
     nifty50State.currentCandle.close = price;
+
+    if (cumulativeVolume !== null && nifty50State.volumeAtCandleStart !== null) {
+      nifty50State.currentCandle.volume = Math.max(0, cumulativeVolume - nifty50State.volumeAtCandleStart);
+    }
+
     pushNifty50Update();
     return;
   }
 
   // Minute changed — finalize current candle
+  if (cumulativeVolume !== null && nifty50State.volumeAtCandleStart !== null) {
+    nifty50State.currentCandle.volume = Math.max(0, cumulativeVolume - nifty50State.volumeAtCandleStart);
+  }
+
   const finishedCandle = { ...nifty50State.currentCandle };
   nifty50State.completedCandles.push(finishedCandle);
 
@@ -853,6 +865,7 @@ function handleNifty50Tick(tick) {
   }
 
   nifty50State.lastMinute = minute;
+  nifty50State.volumeAtCandleStart = cumulativeVolume;
   nifty50State.currentCandle = {
     time: minute,
     open: price,
