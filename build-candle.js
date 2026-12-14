@@ -3,6 +3,7 @@ require("dotenv").config();
 const { SmartAPI, WebSocketV2 } = require("smartapi-javascript");
 const { authenticator } = require("otplib");
 const { loadScripMaster } = require("./loadScripMaster");
+const { buildAliasMaps } = require("./symbolAlias");
 const { fetchHistoricalCandles } = require("./fetchHistoricalCandles");
 
 // Global smartApi instance for session refresh
@@ -62,6 +63,8 @@ let nifty50State = {
   subscribed: false,
   historyLoaded: false,
 };
+// Full multi-day history kept for re-push to server.js (chart back-context)
+let nifty50FullHistory = [];
 
 // Always-on index signal streams fed to the strategy under fixed names.
 // FAKE_CE = Nifty50 candles as-is. FAKE_PE = vertically mirrored around a
@@ -91,8 +94,11 @@ let subscribedStrategySymbols = new Set();
 let subscribedWatchlistTokens = new Set();
 
 // Keep symbol <-> token maps in memory
+// symbolToTokenMap also holds wire-format aliases (SENSEX17DEC2683900CE)
+// so frontend symbols resolve in either spelling
 let symbolToTokenMap = {};
 let tokenToSymbolMap = {};
+let canonicalToAlias = {};
 let lastHistoryFetchTimeBySymbol = {};
 let lastSymbolTokenMapRefresh = 0;
 let failedSymbolCooldown = {};
@@ -141,6 +147,13 @@ async function buildSymbolTokenMaps() {
       symbolToTokenMap[symbol] = token;
       tokenToSymbolMap[token] = symbol;
     });
+
+    // Wire-format aliases resolve to the same tokens
+    const aliasMaps = buildAliasMaps(rows);
+    canonicalToAlias = aliasMaps.canonicalToAlias;
+    for (const [alias, canonical] of Object.entries(aliasMaps.aliasToCanonical)) {
+      symbolToTokenMap[alias] = symbolToTokenMap[canonical];
+    }
 
     lastSymbolTokenMapRefresh = Date.now();
     console.log("Symbol-token maps ready");
@@ -690,7 +703,18 @@ function handleTick(tick) {
   const price = extractTickPrice(tick);
   const minute = extractTickMinute(tick);
   const tickToken = extractTickToken(tick);
-  const tickSymbol = tokenToSymbolMap[tickToken] || null;
+  const canonicalTickSymbol = tokenToSymbolMap[tickToken] || null;
+  const aliasTickSymbol = canonicalTickSymbol
+    ? canonicalToAlias[canonicalTickSymbol]
+    : null;
+  // Report under whichever spelling the symbol was registered with —
+  // candle state, strategy server and frontend all key by that name
+  const tickSymbol =
+    canonicalTickSymbol && candleStateBySymbol[canonicalTickSymbol]
+      ? canonicalTickSymbol
+      : aliasTickSymbol && candleStateBySymbol[aliasTickSymbol]
+        ? aliasTickSymbol
+        : canonicalTickSymbol;
 
   if (!price || !minute) {
     console.log("Tick ignored due to missing price/time:", tick);
@@ -913,6 +937,21 @@ setInterval(() => {
   if (nifty50State.completedCandles.length > 0 || nifty50State.currentCandle) {
     _doPushNifty50();
   }
+  // History refill: tiny count probe; heavy POST only when server lost it
+  if (nifty50FullHistory.length > 0) {
+    fetch("http://localhost:2000/nifty50-history-count")
+      .then((r) => r.json())
+      .then((d) => {
+        if (!d || d.count === 0) {
+          return fetch("http://localhost:2000/nifty50-history", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ candles: nifty50FullHistory }),
+          });
+        }
+      })
+      .catch(() => {});
+  }
 }, 15000);
 
 async function subscribeNifty50(ws, smartApi) {
@@ -929,7 +968,7 @@ async function subscribeNifty50(ws, smartApi) {
         String(now.getHours()).padStart(2, "0") + ":" +
         String(now.getMinutes()).padStart(2, "0");
 
-      const from = new Date(now.getTime() - 5 * 24 * 60 * 60 * 1000);
+      const from = new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000);
       const fromDate =
         from.getFullYear() + "-" +
         String(from.getMonth() + 1).padStart(2, "0") + "-" +
@@ -948,6 +987,15 @@ async function subscribeNifty50(ws, smartApi) {
       if (Array.isArray(historicalCandles) && historicalCandles.length > 0) {
         nifty50State.completedCandles = historicalCandles.slice(-NIFTY50_MAX_CANDLES);
         nifty50State.historyLoaded = true;
+        nifty50FullHistory = historicalCandles;
+
+        // Push the full fetched history to server.js so charts can show
+        // multi-day context without bloating the live stream.
+        fetch("http://localhost:2000/nifty50-history", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ candles: historicalCandles }),
+        }).catch((e) => console.error("[NIFTY50] History push failed:", e.message));
         console.log("[NIFTY50] Historical candles loaded:", nifty50State.completedCandles.length);
         pushNifty50Update();
 
