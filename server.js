@@ -13,6 +13,7 @@ const express = require("express");
 const cors = require("cors");
 const { WebSocketServer } = require("ws");
 const { loadScripMaster, filterNiftyOptions } = require("./loadScripMaster");
+const { buildAliasMaps } = require("./symbolAlias");
 
 const app = express();
 const allowedOrigins = [
@@ -39,7 +40,7 @@ app.use(cors({
   },
   credentials: true
 }));
-app.use(express.json());
+app.use(express.json({ limit: "25mb" }));
 
 const PORT = 2000;
 
@@ -69,6 +70,21 @@ console.error = (...args) => {
 };
 
 let allOptionRows = [];
+
+// Alternate spellings (e.g. "SENSEX17DEC2683900CE" wire format) ↔ scrip-master
+// symbols ("SENSEX26D1783900CE"). Rebuilt on every scrip-master reload so
+// frontend symbols in either format resolve to the same contract.
+let symbolAliasMaps = { aliasToCanonical: {}, canonicalToAlias: {} };
+
+// All spellings of the same contract (the given one + its alias, if any)
+function equivalentSymbols(sym) {
+  const s = String(sym).trim();
+  return [
+    s,
+    symbolAliasMaps.aliasToCanonical[s],
+    symbolAliasMaps.canonicalToAlias[s],
+  ].filter(Boolean);
+}
 
 // Store latest market time (updated by build-candle)
 let latestMarketTime = null;
@@ -173,8 +189,8 @@ app.post("/active-strategy-symbols", (req, res) => {
     return res.status(400).json({ message: "invalid symbol format" });
   }
 
-  // Already present
-  if (activeStrategySymbols.includes(angelSymbol)) {
+  // Already present (any spelling of the same contract counts)
+  if (equivalentSymbols(angelSymbol).some((s) => activeStrategySymbols.includes(s))) {
     return res.json({
       message: "symbol already active",
       symbols: activeStrategySymbols,
@@ -210,22 +226,26 @@ app.delete("/active-strategy-symbols", (req, res) => {
   }
 
   const angelSymbol = String(symbol).trim();
+  const equivalents = equivalentSymbols(angelSymbol);
 
-  activeStrategySymbols = activeStrategySymbols.filter((s) => s !== angelSymbol);
+  activeStrategySymbols = activeStrategySymbols.filter((s) => !equivalents.includes(s));
 
-  // Queue for build-candle.js to pick up
-  pendingSymbolRemovals.push(angelSymbol);
+  // Queue for build-candle.js to pick up (all spellings — it may have
+  // registered the contract under a different one)
+  pendingSymbolRemovals.push(...equivalents);
 
   // Tell strategy server to drop this symbol's candle history + last eval,
   // so a frozen stale signal can't fire if the symbol is re-added later
-  fetch("http://localhost:4000/remove-symbol", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ symbol: angelSymbol }),
-  }).catch(() => {});
+  for (const s of equivalents) {
+    fetch("http://localhost:4000/remove-symbol", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ symbol: s }),
+    }).catch(() => {});
+  }
 
   // Keep legacy activeSymbol in sync
-  if (activeSymbol === angelSymbol) {
+  if (equivalents.includes(activeSymbol)) {
     activeSymbol = activeStrategySymbols[0] || null;
   }
 
@@ -268,10 +288,12 @@ app.post("/watchlist-symbols", (req, res) => {
     .filter(Boolean);
 
   // Auto-remove active strategy symbols no longer in the watchlist
-  const removed = activeStrategySymbols.filter((s) => !watchlistSymbols.includes(s));
+  // (compare across spellings — frontend may hold the alias form)
+  const watchlistSet = new Set(symbols.flatMap((s) => equivalentSymbols(s)));
+  const removed = activeStrategySymbols.filter((s) => !watchlistSet.has(s));
   if (removed.length > 0) {
-    activeStrategySymbols = activeStrategySymbols.filter((s) => watchlistSymbols.includes(s));
-    if (activeSymbol && !watchlistSymbols.includes(activeSymbol)) {
+    activeStrategySymbols = activeStrategySymbols.filter((s) => watchlistSet.has(s));
+    if (activeSymbol && !watchlistSet.has(activeSymbol)) {
       activeSymbol = activeStrategySymbols[0] || null;
     }
     console.log("Auto-removed strategy symbols not in watchlist:", removed);
@@ -322,10 +344,15 @@ app.post("/price-update", (req, res) => {
 
   const angelSymbol = String(symbol).trim();
 
-  latestPricesBySymbol[angelSymbol] = {
+  const priceInfo = {
     ltp: Number(ltp),
     marketTime: marketTime || latestMarketTime,
   };
+  // Store under every spelling so /prices matches whichever form the
+  // frontend is holding (scrip-master vs wire format)
+  for (const s of equivalentSymbols(angelSymbol)) {
+    latestPricesBySymbol[s] = priceInfo;
+  }
 
   res.json({
     message: "price updated",
@@ -402,6 +429,24 @@ app.post("/nifty50-candle-update", (req, res) => {
   res.json({ ok: true });
 });
 
+// Older NIFTY history (fetched once at build-candle startup) — kept separate so
+// the 700-candle live stream stays light; charts prepend this for context.
+let nifty50History = [];
+
+app.post("/nifty50-history", (req, res) => {
+  const { candles } = req.body;
+  if (Array.isArray(candles)) nifty50History = candles;
+  res.json({ ok: true });
+});
+
+app.get("/nifty50-history", (req, res) => {
+  res.json({ candles: nifty50History });
+});
+
+app.get("/nifty50-history-count", (req, res) => {
+  res.json({ count: nifty50History.length });
+});
+
 // REST history endpoint — frontend fetches once on chart mount (Zerodha-style)
 app.get("/nifty50-candles", (req, res) => {
   res.json(nifty50CandleData);
@@ -466,7 +511,9 @@ app.get("/prices", (req, res) => {
       symbol,
       ltp: priceInfo ? priceInfo.ltp : null,
       marketTime: priceInfo ? priceInfo.marketTime : latestMarketTime,
-      isActiveSymbol: activeStrategySymbols.includes(angelSymbol),
+      isActiveSymbol: equivalentSymbols(angelSymbol).some((s) =>
+        activeStrategySymbols.includes(s)
+      ),
     };
   });
 
@@ -479,6 +526,7 @@ async function refreshScripMaster() {
     const rows = await loadScripMaster();
     const niftyOptions = filterNiftyOptions(rows);
     allOptionRows = niftyOptions;
+    symbolAliasMaps = buildAliasMaps(allOptionRows);
     console.log("Scrip master refreshed — NIFTY option rows:", allOptionRows.length);
   } catch (error) {
     console.error("Scrip master refresh failed:", error.message);
@@ -493,6 +541,8 @@ async function startServer() {
     const niftyOptions = filterNiftyOptions(rows);
 
     allOptionRows = niftyOptions;
+    symbolAliasMaps = buildAliasMaps(allOptionRows);
+    console.log("Symbol aliases:", Object.keys(symbolAliasMaps.aliasToCanonical).length);
 
     console.log("Scrip master loaded");
     console.log("NIFTY option rows:", allOptionRows.length);
