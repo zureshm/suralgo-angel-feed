@@ -505,7 +505,10 @@ app.get("/prices", (req, res) => {
 
   const result = symbols.map((symbol) => {
     const angelSymbol = symbol;
-    const priceInfo = latestPricesBySymbol[angelSymbol];
+    // Find price under any spelling (scrip-master or wire format)
+    const priceInfo = equivalentSymbols(angelSymbol)
+      .map(s => latestPricesBySymbol[s])
+      .find(p => p);
 
     return {
       symbol,
